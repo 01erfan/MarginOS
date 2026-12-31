@@ -13,7 +13,6 @@ import {
   Boxes,
   BriefcaseBusiness,
   Check,
-  ChevronDown,
   FileSpreadsheet,
   Gauge,
   LayoutDashboard,
@@ -359,7 +358,7 @@ function Workspace({ token, logout, toast, notify }: {
           onClick={() => setMobileNav(false)}
         />
       )}
-      <aside className={`sidebar ${mobileNav ? "open" : ""}`}>
+      <aside id="workspace-menu" className={`sidebar ${mobileNav ? "open" : ""}`}>
         <div className="sidebar-brand">
           <div className="brand-mark">
             <Activity size={20} />
@@ -372,21 +371,21 @@ function Workspace({ token, logout, toast, notify }: {
           </div>
           <button
             className="icon-button mobile-close"
+            aria-label="بستن منوی اصلی"
             onClick={() => setMobileNav(false)}
           >
             <X size={18} />
           </button>
         </div>
-        <button className="workspace-switch">
+        <div className="workspace-switch">
           <span className="workspace-avatar">
             {business.slice(0, 1) || "ک"}
           </span>
           <span className="workspace-name">
             <b>{business || "کسب‌وکار من"}</b>
-            <small>پلن شروع</small>
+            <small>فضای کاری فعلی</small>
           </span>
-          <ChevronDown size={15} />
-        </button>
+        </div>
         <div className="nav-scroll">
           {navGroups.map((group) => (
             <div className="nav-group" key={group.label}>
@@ -397,6 +396,7 @@ function Workspace({ token, logout, toast, notify }: {
                   <button
                     key={item.id}
                     className={`nav-item ${page === item.id ? "active" : ""}`}
+                    aria-current={page === item.id ? 'page' : undefined}
                     onClick={() => {
                       setPage(item.id as Page);
                       setMobileNav(false);
@@ -423,7 +423,7 @@ function Workspace({ token, logout, toast, notify }: {
             </button>}
             <button
               className={`nav-item ${page === "settings" ? "active" : ""}`}
-              onClick={() => setPage("settings")}
+              onClick={() => { setPage("settings"); setMobileNav(false); }}
             >
               <Settings size={17} />
               <span>تنظیمات</span>
@@ -431,21 +431,11 @@ function Workspace({ token, logout, toast, notify }: {
           </div>
         </div>
         <div className="sidebar-bottom">
-          <div className="plan-card">
-            <div className="plan-icon">
-              <Sparkles size={16} />
-            </div>
-            <div>
-              <b>هوشمندی بیشتر</b>
-              <small>با پلن حرفه‌ای، یک قدم جلوتر.</small>
-            </div>
-            <ArrowLeft size={15} />
-          </div>
           <div className="profile-row">
             <div className="profile-avatar">{(business || "ک")[0]}</div>
             <div className="profile-text">
               <b>{business || "مدیر کسب‌وکار"}</b>
-              <small>مدیر کل</small>
+              <small>{platformAdmin ? 'مدیر سامانه' : me.data?.role === 'Owner' ? 'مالک کسب‌وکار' : 'کاربر فضای کاری'}</small>
             </div>
             <button className="icon-button" title="خروج" onClick={logout}>
               <LogOut size={16} />
@@ -458,6 +448,9 @@ function Workspace({ token, logout, toast, notify }: {
           <div className="topbar-start">
             <button
               className="icon-button mobile-menu"
+              aria-label="باز کردن منوی اصلی"
+              aria-controls="workspace-menu"
+              aria-expanded={mobileNav}
               onClick={() => setMobileNav(true)}
             >
               <Menu size={20} />
@@ -483,17 +476,17 @@ function Workspace({ token, logout, toast, notify }: {
             </button>
             <button
               className="icon-button notification-button"
-              title="اعلان‌ها"
+              title="بررسی ریسک قیمت‌گذاری"
               onClick={() => setPage("pricing")}
             >
               <Bell size={17} />
-              <i />
+              {!!dashboard.data?.critical_products.length && <i />}
             </button>
             <span className="top-avatar">{(business || "ک")[0]}</span>
           </div>
         </header>
         <div className="page-content">
-          <div className="page-heading">
+          <div className={`page-heading ${page === 'dashboard' ? 'overview-heading' : ''}`}>
             <div>
               <div className="date-caption">
                 <span className="date-dot" />{" "}
@@ -505,7 +498,7 @@ function Workspace({ token, logout, toast, notify }: {
               <h1>
                 {page === "dashboard" ? (
                   <>
-                    تصویر روشن‌تری از <em>سودت</em> داشته باش.
+                    فروش و سود <em>کسب‌وکار</em>
                   </>
                 ) : (
                   titles[page]
@@ -513,19 +506,18 @@ function Workspace({ token, logout, toast, notify }: {
               </h1>
               <p>
                 {page === "dashboard"
-                  ? "خلاصه‌ای از وضعیت مالی و عملیاتی کسب‌وکارت در یک نگاه."
+                  ? "سود فروش‌های ثبت‌شده را با هزینهٔ جایگزینی کالاها مقایسه کنید."
                   : pageDescription(page)}
               </p>
             </div>
             <div className="heading-actions">
               {page === "dashboard" && (
-                <button
+                <><button className="button primary" onClick={() => setModal('sale')}><Plus size={16} /> ثبت فروش</button><button
                   className="button secondary"
                   onClick={() => setPage("reports")}
                 >
-                  <FileSpreadsheet size={16} /> گزارش عملکرد{" "}
-                  <ChevronDown size={14} />
-                </button>
+                  <FileSpreadsheet size={16} /> گزارش عملکرد
+                </button></>
               )}
               {page === "products" && (
                 <button
@@ -774,8 +766,8 @@ function DashboardPage({
   ];
   return (
     <>
-      <section className="metric-grid">
-        {metrics.map((m, i) => {
+      <section className="metric-grid overview-metrics" aria-label="شاخص‌های مالی کسب‌وکار">
+        {metrics.map((m) => {
           const Icon = m.icon;
           return (
             <article className={`metric-card metric-${m.tone}`} key={m.label}>
@@ -786,18 +778,14 @@ function DashboardPage({
                 </i>
               </div>
               <strong className="metric-value">
-                {loading ? <span className="skeleton" /> : m.value}
+                {loading ? <span className="skeleton" /> : <bdi>{m.value}</bdi>}
               </strong>
               <div className="metric-bottom">
                 <span className="metric-change">
-                  <span className="mini-trend">
-                    <ArrowUpRight size={12} />
-                  </span>
                   {m.change}
                 </span>
                 <span>{m.note}</span>
               </div>
-              <span className="metric-index">۰{i + 1}</span>
             </article>
           );
         })}

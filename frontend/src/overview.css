@@ -1,0 +1,27 @@
+.overview-heading { border-block-end: 1px solid var(--line); padding-block-end: 18px }
+.overview-heading h1 { font-size: clamp(1.45rem, 2.4vw, 2rem); line-height: 1.5 }
+.overview-heading p, .overview-heading .date-caption { font-size: .8rem; color: var(--ink) }
+.overview-heading .heading-actions .button { min-height: 42px; font-size: .82rem; padding-inline: 14px }
+.overview-metrics .metric-card { padding: 15px; border-block-start: 3px solid var(--line) }
+.overview-metrics .metric-teal { border-block-start-color: #208579 }
+.overview-metrics .metric-amber { border-block-start-color: #af853f }
+.overview-metrics .metric-top { font-size: .82rem; color: var(--ink); gap: 5px }
+.overview-metrics .metric-value { white-space: normal; overflow-wrap: anywhere; font-size: clamp(1.05rem, 1.5vw, 1.5rem); font-variant-numeric: tabular-nums; line-height: 1.6; margin-block: 10px }
+.overview-metrics .metric-bottom { color: var(--muted); font-size: .74rem; line-height: 1.65 }
+.overview-metrics .metric-change { color: var(--ink) }
+.app-shell :is(button,a,select,input):focus-visible { outline: 2px solid var(--teal); outline-offset: 2px }
+@media(max-width:820px){
+  .sidebar:not(.open) { visibility:hidden }
+  .sidebar .nav-item,.topbar .icon-button,.sidebar .icon-button { min-height:44px }
+  .sidebar .nav-item { font-size:.88rem }
+  .topbar .icon-button,.sidebar .icon-button { min-width:44px }
+}
+@media(max-width:540px){
+  .overview-heading { display:grid; gap:12px }
+  .overview-heading p { max-width:none }
+  .overview-heading .heading-actions { display:grid; grid-template-columns:1fr 1fr }
+  .overview-heading .heading-actions .button { min-height:44px }
+  .overview-metrics .metric-card { padding:10px }
+  .overview-metrics .metric-value { font-size:1.08rem }
+  .overview-metrics .metric-top i { flex-shrink:0 }
+}
