@@ -3,6 +3,7 @@ from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
+from app import ledger  # Register the journal and posting tables with Base.metadata.
 from app.models import Base
 from app.settings import DATABASE_URL
 

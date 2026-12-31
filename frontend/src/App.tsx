@@ -14,7 +14,6 @@ import {
   BriefcaseBusiness,
   Check,
   ChevronDown,
-  CircleHelp,
   Clock3,
   FileSpreadsheet,
   Gauge,
@@ -55,6 +54,8 @@ import {
   toman,
 } from "./api";
 import { QuoteDesk } from './QuoteDesk';
+import FinancePage from './FinancePage';
+import { PartySelect, selectedContact, settlement, useContacts } from './AccountingContacts';
 
 type Page =
   | "dashboard"
@@ -122,7 +123,6 @@ type Dashboard = {
   product_count: number;
   sale_count: number;
 };
-type Contact = { id: number; name: string; phone: string; notes: string };
 type Profile = { email: string; role: string; business_name: string };
 type SalesSummary = {
   sale_count: number;
@@ -335,6 +335,8 @@ function App() {
     localStorage.removeItem("marginos-business");
     setToken(null);
     setSearch("");
+    setModal(null);
+    setPage("dashboard");
     queryClient.clear();
   };
   const notify = (message: string) => {
@@ -589,6 +591,7 @@ function App() {
                 if (!confirm("این کالا حذف نرم می‌شود. ادامه می‌دهی؟")) return;
                 try {
                   await request(`/api/products/${id}`, { method: "DELETE" });
+                  await queryClient.invalidateQueries({ queryKey: ["accounting"] });
                   await queryClient.invalidateQueries({
                     queryKey: ["products"],
                   });
@@ -647,7 +650,7 @@ function App() {
             />
           )}
           {page === "assistant" && <AssistantPage />}
-          {page === "finance" && <FinancePage data={dashboard.data} />}
+          {page === "finance" && <FinancePage />}
           {page === "settings" && (
             <SettingsPage
               profile={me.data}
@@ -677,6 +680,7 @@ function App() {
               queryClient.invalidateQueries({ queryKey: ["sales-daily"] }),
               queryClient.invalidateQueries({ queryKey: ["movements"] }),
               queryClient.invalidateQueries({ queryKey: ["contacts"] }),
+              queryClient.invalidateQueries({ queryKey: ["accounting"] }),
             ]);
             notify(msg);
           }}
@@ -706,7 +710,7 @@ function pageDescription(page: Page) {
       pricing: "پیش از فروش، ریسک قیمت‌گذاری هر کالا را بررسی کن.",
       reports: "گزارش‌ها بر اساس داده‌های واقعی ثبت‌شده در کسب‌وکار.",
       assistant: "برای تحلیل داده‌های واقعی کسب‌وکارت آماده است.",
-      finance: "نمای مالی بر پایهٔ فروش‌ها و موجودی ثبت‌شده.",
+      finance: "صورت‌های مالی، ماندهٔ طرف حساب‌ها و اسناد این کسب‌وکار.",
       settings: "اطلاعات و وضعیت اتصال فضای کاری.",
     } as Record<string, string>
   )[page];
@@ -1517,10 +1521,7 @@ function ContactsPage({
   kind: "customer" | "supplier";
   onCreate: () => void;
 }) {
-  const query = useQuery({
-    queryKey: ["contacts", kind],
-    queryFn: () => request<Contact[]>(`/api/contacts/${kind}`),
-  });
+  const query = useContacts(kind);
   const [q, setQ] = useState("");
   const filtered = (query.data ?? []).filter(
     (c) => c.name.includes(q) || c.phone.includes(q),
@@ -1541,7 +1542,7 @@ function ContactsPage({
           {kind === "customer" ? "مشتری" : "تأمین‌کننده"}
         </span>
       </div>
-      {query.isLoading ? (
+      {query.isError ? <div role="alert" className="inline-error">{query.error.message} <button onClick={() => void query.refetch()}>تلاش دوباره</button></div> : query.isLoading ? (
         <LoadingRows />
       ) : filtered.length ? (
         <div className="table-wrap">
@@ -1551,7 +1552,6 @@ function ContactsPage({
                 <th>نام</th>
                 <th>شماره تماس</th>
                 <th>یادداشت</th>
-                <th>وضعیت حساب</th>
               </tr>
             </thead>
             <tbody>
@@ -1565,9 +1565,6 @@ function ContactsPage({
                   </td>
                   <td>{c.phone || "—"}</td>
                   <td>{c.notes || "—"}</td>
-                  <td>
-                    <span className="tag neutral">نیازمند ثبت تراکنش</span>
-                  </td>
                 </tr>
               ))}
             </tbody>
@@ -1954,69 +1951,6 @@ function AssistantPage() {
   );
 }
 
-function FinancePage({ data }: { data?: Dashboard }) {
-  return (
-    <div className="stack-layout">
-      <section className="metric-grid compact-metrics">
-        <Metric
-          label="فروش ثبت‌شده"
-          value={toman(data?.sales_total)}
-          note="درآمد خالص فاکتورهای فروش"
-          tone="blue"
-        />
-        <Metric
-          label="مطالبات باز"
-          value="نامشخص"
-          note="هنوز حساب دریافت ثبت نشده"
-          tone="amber"
-        />
-        <Metric
-          label="بدهی تأمین‌کنندگان"
-          value="نامشخص"
-          note="هنوز حساب پرداخت ثبت نشده"
-          tone="violet"
-        />
-        <Metric
-          label="جریان نقدی خالص"
-          value="نامشخص"
-          note="دریافت/پرداخت ثبت نشده"
-          tone="teal"
-        />
-      </section>
-      <div className="report-note">
-        <CircleHelp size={17} />
-        <span>
-          فروش‌های اعتباری و دفتر دریافت/پرداخت در این نسخه موجود نیستند؛
-          بنابراین ماندهٔ مطالبات، بدهی و پیش‌بینی نقدینگی نمایش داده نمی‌شود.
-          این مقادیر عمداً به‌عنوان صفر یا دادهٔ واقعی جا زده نشده‌اند.
-        </span>
-      </div>
-      <section className="panel">
-        <div className="panel-heading compact">
-          <div>
-            <span className="section-kicker">مبنای مالی</span>
-            <h2>وضعیت اطلاعات ثبت‌شده</h2>
-          </div>
-        </div>
-        <div className="finance-summary">
-          <div>
-            <span>فاکتورهای فروش</span>
-            <b>{numberFa(data?.sale_count)}</b>
-          </div>
-          <div>
-            <span>ارزش بهای موجودی</span>
-            <b>{toman(data?.inventory_value)}</b>
-          </div>
-          <div>
-            <span>هزینه جایگزینی معتبر در فروش</span>
-            <b>{numberFa(data?.replacement_priced_sales)}</b>
-          </div>
-        </div>
-      </section>
-    </div>
-  );
-}
-
 function SettingsPage({
   profile,
   healthLabel,
@@ -2099,6 +2033,11 @@ function EntryModal({
   onSuccess: (s: string) => void;
 }) {
   const isContact = type === "customer" || type === "supplier";
+  const [method, setMethod] = useState<'cash' | 'credit'>('cash');
+  const [contactId, setContactId] = useState('');
+  const partyKind = type === 'sale' ? 'customer' : 'supplier';
+  const contacts = useContacts(partyKind, method === 'credit');
+  const available = contacts.isSuccess ? contacts.data : undefined;
   const [form, setForm] = useState<Record<string, string>>({
     category: "عمومی",
     unit: "عدد",
@@ -2110,7 +2049,6 @@ function EntryModal({
     ...(purchaseProduct && { product_id: String(purchaseProduct.id), unit_cost: purchaseProduct.cost, quantity: "" }),
   });
   const [error, setError] = useState("");
-  const queryClient = useQueryClient();
   const mutation = useMutation({
     mutationFn: async () => {
       if (type === "product")
@@ -2129,6 +2067,7 @@ function EntryModal({
             quantity: form.quantity,
             sale_price: form.sale_price,
             discount: form.discount || "0",
+            ...settlement(method, contactId, available),
           }),
         });
       if (type === "purchase")
@@ -2138,7 +2077,8 @@ function EntryModal({
             product_id: Number(form.product_id),
             quantity: form.quantity,
             unit_cost: form.unit_cost,
-            supplier: form.supplier || "",
+            supplier: method === 'credit' ? selectedContact(contactId, available)?.name : form.supplier || "",
+            ...settlement(method, contactId, available),
           }),
         });
       return request(`/api/contacts/${type}`, {
@@ -2151,7 +2091,6 @@ function EntryModal({
       });
     },
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["contacts"] });
       onSuccess(
         type === "product"
           ? "کالا ثبت شد"
@@ -2303,13 +2242,19 @@ function EntryModal({
                   required: true,
                 })}
               </div>
-              {input("supplier", "نام تأمین‌کننده", { placeholder: "اختیاری" })}
+              {method === 'cash' && input("supplier", "نام تأمین‌کننده", { placeholder: "اختیاری" })}
               <div className="form-hint">
                 <Truck size={15} /> هزینهٔ میانگین موزون و موجودی به‌روز
                 می‌شوند.
               </div>
             </>
           )}
+          {(type === 'sale' || type === 'purchase') && <>
+            <label>روش تسویه<select value={method} onChange={e => {
+              setMethod(e.target.value === 'credit' ? 'credit' : 'cash'); setContactId(''); setError('');
+            }}><option value="cash">نقدی</option><option value="credit">اعتباری</option></select></label>
+            {method === 'credit' && <PartySelect kind={partyKind} query={contacts} value={contactId} change={setContactId} />}
+          </>}
           {isContact && (
             <>
               {input("name", "نام / عنوان", {
@@ -2331,8 +2276,7 @@ function EntryModal({
                 />
               </label>
               <div className="form-hint">
-                <Users size={15} /> مانده‌حساب پس از فعال‌سازی ثبت فاکتورهای
-                اعتباری محاسبه می‌شود.
+                <Users size={15} /> ماندهٔ طرف حساب‌ها در بخش مالی و نقدینگی نمایش داده می‌شود.
               </div>
             </>
           )}
@@ -2345,7 +2289,7 @@ function EntryModal({
             >
               انصراف
             </button>
-            <button className="button primary" disabled={mutation.isPending}>
+            <button className="button primary" disabled={mutation.isPending || (method === 'credit' && !selectedContact(contactId, available))}>
               {mutation.isPending ? "در حال ثبت…" : "ثبت اطلاعات"}
               <ArrowLeft size={15} />
             </button>

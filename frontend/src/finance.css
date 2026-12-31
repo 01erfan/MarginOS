@@ -1,0 +1,11 @@
+.ledger-statements { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr)); gap:1rem }
+.ledger-panel { min-width:0; padding:1rem }
+.ledger-panel h2 { font-size:1rem; margin:0 0 .75rem }
+.ledger-panel p,.ledger-panel summary,.ledger-pages,.ledger-panel dl { font-size:.85rem }
+.ledger-panel dd { margin:0; font-variant-numeric:tabular-nums }
+.ledger-panel summary { padding:.75rem 0; cursor:pointer; overflow-wrap:anywhere }
+.ledger-panel details + details { border-top:1px solid var(--line) }
+.ledger-panel .ledger-form { padding:0 }
+.ledger-form fieldset { border:0; margin:0; padding:0; display:grid; gap:.65rem; max-width:32rem; min-width:0 }
+.ledger-form button { justify-self:start }
+.ledger-pages { display:flex; align-items:center; gap:.7rem; margin-top:1rem }

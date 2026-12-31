@@ -1,16 +1,12 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Product, request, toman } from './api'
+import { normalizeDigits } from './format'
 import './quote-desk.css'
 
 type Quote = { historical_profit: string; replacement_profit: string | null; target_price: string; status: Product['pricing_status']; reason: string }
 type Scenario = { after_profit: string; change: string }
 const statuses = { safe: 'حاشیه هدف تأمین می‌شود', warning: 'زیر حاشیه هدف', critical: 'زیان جایگزینی', insufficient_data: 'هزینه جایگزینی نامشخص' }
-
-export function normalizeDigits(text: string) {
-  return text.trim().replace(/[۰-۹]/g, c => String(c.charCodeAt(0) - 1776))
-    .replace(/[٠-٩]/g, c => String(c.charCodeAt(0) - 1632)).replace(/٫/g, '.')
-}
 
 export async function checkOffer(product: Product, price: string, margin: string, increase: number, signal?: AbortSignal) {
   const body = JSON.stringify({cost: product.cost, replacement_cost: product.replacement_cost,

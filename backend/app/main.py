@@ -7,17 +7,20 @@ import re
 import time
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, with_config
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.orm import Session
 from typing_extensions import TypedDict
 
 from .finance import money, profit_summary, target_price, weighted_average_cost
 from .assistant import ask_openai
+from . import ledger
+from .account_reports import create_account_reports_router
+from .vouchers import VoucherCreate, create_voucher
 from .models import Base, Contact, InventoryMovement, Product, Purchase, Sale, SessionLocal, Tenant, User, engine
 from .settings import SECRET_KEY, TOKEN_TTL_SECONDS
 
@@ -104,6 +107,7 @@ def authenticated_user(authorization: Annotated[str | None, Header()] = None,
 
 CurrentUser = Annotated[User, Depends(authenticated_user)]
 Database = Annotated[Session, Depends(db_session)]
+app.include_router(create_account_reports_router(authenticated_user, db_session))
 
 
 class RegisterInput(BaseModel):
@@ -147,14 +151,19 @@ class ProductPatch(TypedDict, total=False):
     sale_price: Amount
 
 
-class SaleInput(BaseModel):
+class PaymentTerms(BaseModel):
+    payment_method: Literal['cash', 'credit'] = 'cash'
+    contact_id: int | None = Field(default=None, gt=0)
+
+
+class SaleInput(PaymentTerms):
     product_id: int
     quantity: TransactionQuantity
     sale_price: Amount
     discount: Amount = Decimal("0")
 
 
-class PurchaseInput(BaseModel):
+class PurchaseInput(PaymentTerms):
     product_id: int
     quantity: TransactionQuantity
     unit_cost: Amount
@@ -165,6 +174,42 @@ class ContactInput(BaseModel):
     name: str = Field(min_length=1, max_length=180)
     phone: str = ""
     notes: str = ""
+
+
+class CashInput(BaseModel):
+    kind: Literal['receipt', 'payment', 'expense', 'capital']
+    amount: Annotated[Amount, Field(gt=0)]
+    contact_id: int | None = Field(default=None, gt=0)
+    description: str = Field(min_length=1, max_length=240)
+
+
+def lock_inventory(db, tenant_id):
+    # Acquire a write lock before reading balances (SQLite ignores SELECT FOR UPDATE).
+    db.execute(update(Tenant).where(Tenant.id == tenant_id).values(name=Tenant.name))
+
+
+def inventory_value(db, tenant_id):
+    rows = db.execute(select(Product.quantity, Product.cost).where(
+        Product.tenant_id == tenant_id, Product.deleted_at.is_(None)))
+    return sum((qty * cost for qty, cost in rows), Decimal('0'))
+
+
+def trade_account(db, tenant_id, terms, kind):
+    if terms.payment_method == 'cash':
+        if terms.contact_id is not None:
+            raise HTTPException(422, 'حساب شخص فقط برای معاملهٔ نسیه است')
+        return 'cash'
+    if terms.contact_id is None or not db.scalar(select(Contact.id).where(Contact.id == terms.contact_id,
+            Contact.kind == kind, Contact.tenant_id == tenant_id)):
+        raise HTTPException(422, 'برای معاملهٔ نسیه، شخص معتبر همین کسب‌وکار را انتخاب کنید')
+    return 'ar' if kind == 'customer' else 'ap'
+
+
+def post_document(db, tenant_id, source, source_id, description, lines):
+    try:
+        return ledger.post(db, tenant_id, source, source_id, description, lines)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 class PriceCheckInput(BaseModel):
@@ -258,12 +303,17 @@ def list_products(user: CurrentUser, db: Database, q: str = "", limit: int = 100
 
 @app.post("/api/products", status_code=201, response_class=DecimalJSONResponse)
 def create_product(data: ProductInput, user: CurrentUser, db: Database):
+    lock_inventory(db, user.tenant_id)
+    before = inventory_value(db, user.tenant_id) if data.quantity else Decimal(0)
     product = Product(tenant_id=user.tenant_id, **data.model_dump())
     db.add(product)
     db.flush()
     if product.quantity > 0:
         db.add(InventoryMovement(tenant_id=user.tenant_id, product_id=product.id,
             kind="opening", quantity=product.quantity, unit_cost=product.cost, reference="initial-stock"))
+        opening = money(before + product.quantity * product.cost) - money(before)
+        post_document(db, user.tenant_id, 'opening_stock', product.id, f'موجودی اولیه: {product.name}',
+                      [('inventory', opening, None), ('equity', -opening, None)])
     db.commit()
     db.refresh(product)
     return created_money_response(product_dict(product))
@@ -271,10 +321,13 @@ def create_product(data: ProductInput, user: CurrentUser, db: Database):
 
 @app.patch("/api/products/{product_id}", response_class=DecimalJSONResponse)
 def update_product(product_id: int, data: ProductPatch, user: CurrentUser, db: Database):
+    lock_inventory(db, user.tenant_id)
     product = db.scalar(select(Product).where(Product.id == product_id, Product.tenant_id == user.tenant_id,
         Product.deleted_at.is_(None)))
     if not product:
         raise HTTPException(404, "کالا پیدا نشد")
+    if product.quantity and 'cost' in data and data['cost'] != product.cost:
+        raise HTTPException(409, 'بهای تاریخی کالای موجود از دفتر خرید تعیین می‌شود و قابل بازنویسی نیست')
     for key, value in data.items():
         setattr(product, key, value)
     db.commit()
@@ -285,21 +338,28 @@ def update_product(product_id: int, data: ProductPatch, user: CurrentUser, db: D
 @app.delete("/api/products/{product_id}", status_code=204)
 def delete_product(product_id: int, user: CurrentUser, db: Database):
     from datetime import datetime, timezone
+    lock_inventory(db, user.tenant_id)
     product = db.scalar(select(Product).where(Product.id == product_id, Product.tenant_id == user.tenant_id,
         Product.deleted_at.is_(None)))
     if not product:
         raise HTTPException(404, "کالا پیدا نشد")
+    if product.quantity:
+        raise HTTPException(409, 'کالای دارای موجودی را نمی‌توان از دفاتر حذف کرد')
     product.deleted_at = datetime.now(timezone.utc)
     db.commit()
 
 
 @app.post("/api/purchases", status_code=201, response_class=DecimalJSONResponse)
 def create_purchase(data: PurchaseInput, user: CurrentUser, db: Database):
+    lock_inventory(db, user.tenant_id)
     product = db.scalar(select(Product).where(Product.id == data.product_id, Product.tenant_id == user.tenant_id,
         Product.deleted_at.is_(None)).with_for_update())
     if not product:
         raise HTTPException(404, "کالا پیدا نشد")
-    purchase = Purchase(tenant_id=user.tenant_id, **data.model_dump())
+    account = trade_account(db, user.tenant_id, data, 'supplier')
+    purchase = Purchase(tenant_id=user.tenant_id, **data.model_dump(exclude={'payment_method', 'contact_id'}))
+    before = inventory_value(db, user.tenant_id)
+    previous_value = product.quantity * product.cost
     previous_quantity = product.quantity
     product.cost = weighted_average_cost(previous_quantity, product.cost, data.quantity, data.unit_cost)
     product.quantity += data.quantity
@@ -307,6 +367,11 @@ def create_purchase(data: PurchaseInput, user: CurrentUser, db: Database):
     db.add(purchase)
     db.add(InventoryMovement(tenant_id=user.tenant_id, product_id=product.id, kind="purchase",
         quantity=data.quantity, unit_cost=data.unit_cost, reference=data.supplier))
+    db.flush()
+    total = money(data.quantity * data.unit_cost)
+    stock_delta = money(before - previous_value + product.quantity * product.cost) - money(before)
+    post_document(db, user.tenant_id, 'purchase', purchase.id, f'خرید {product.name}', [
+        ('inventory', stock_delta, None), (account, -total, data.contact_id), ('expense', total-stock_delta, None)])
     db.commit()
     db.refresh(purchase)
     return created_money_response({"id": purchase.id, "product_id": product.id, "quantity": purchase.quantity,
@@ -315,6 +380,7 @@ def create_purchase(data: PurchaseInput, user: CurrentUser, db: Database):
 
 @app.post("/api/sales", status_code=201, response_class=DecimalJSONResponse)
 def create_sale(data: SaleInput, user: CurrentUser, db: Database):
+    lock_inventory(db, user.tenant_id)
     product = db.scalar(select(Product).where(Product.id == data.product_id, Product.tenant_id == user.tenant_id,
         Product.deleted_at.is_(None)).with_for_update())
     if not product:
@@ -323,6 +389,8 @@ def create_sale(data: SaleInput, user: CurrentUser, db: Database):
         raise HTTPException(409, "موجودی برای این فروش کافی نیست")
     if data.discount > data.quantity * data.sale_price:
         raise HTTPException(422, "تخفیف نمی‌تواند از مبلغ فروش بیشتر باشد")
+    account = trade_account(db, user.tenant_id, data, 'customer')
+    before = inventory_value(db, user.tenant_id)
     sale = Sale(tenant_id=user.tenant_id, product_id=product.id, quantity=data.quantity,
         sale_price=data.sale_price, historical_cost=product.cost, replacement_cost=product.replacement_cost,
         discount=data.discount)
@@ -332,6 +400,12 @@ def create_sale(data: SaleInput, user: CurrentUser, db: Database):
         quantity=-data.quantity, unit_cost=product.cost, reference="sale"))
     db.flush()
     result = profit_summary(data.quantity, data.sale_price, product.cost, product.replacement_cost, data.discount)
+    revenue = result['net_revenue']
+    cogs = revenue - result['historical_profit']
+    stock_used = money(before) - money(before - data.quantity * product.cost)
+    post_document(db, user.tenant_id, 'sale', sale.id, f'فروش {product.name}', [
+        (account, revenue, data.contact_id), ('sales', -revenue, None), ('cogs', cogs, None),
+        ('inventory', -stock_used, None), ('expense', stock_used-cogs, None)])
     status, _ = pricing_status(product.replacement_cost, data.quantity, data.quantity * data.sale_price - data.discount)
     db.commit()
     return created_money_response({"id": sale.id, "product": product.name, "quantity": data.quantity, **result,
@@ -460,6 +534,37 @@ def assistant_status(user: CurrentUser):
     return {"provider": "openai" if configured else "disabled", "configured": configured, "available": configured,
         "model": os.getenv("OPENAI_MODEL", "gpt-4o-mini") if configured else None,
         "message": "دستیار OpenAI آمادهٔ پاسخ‌گویی با داده‌های فضای کاری شماست." if configured else "دستیار هوشمند فعال نیست؛ OPENAI_API_KEY در Backend تنظیم نشده است."}
+
+
+@app.get('/api/accounting/summary')
+def accounting_summary(user: CurrentUser, db: Database):
+    return money_response(ledger.summary(db, user.tenant_id))
+
+
+@app.get('/api/accounting/journals')
+def accounting_journals(user: CurrentUser, db: Database, limit: Annotated[int, Query(ge=1, le=200)] = 50,
+                        offset: Annotated[int, Query(ge=0)] = 0):
+    return money_response(ledger.journals(db, user.tenant_id, limit, offset))
+
+
+@app.post('/api/accounting/cash', status_code=201)
+def accounting_cash(data: CashInput, user: CurrentUser, db: Database):
+    try:
+        record = ledger.record_cash(db, user.tenant_id, data.kind, data.amount, data.contact_id, data.description)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    db.commit()
+    return {'recorded': True, 'id': record.id}
+
+
+@app.post('/api/accounting/vouchers', status_code=201)
+def accounting_voucher(data: VoucherCreate, user: CurrentUser, db: Database):
+    try:
+        record = create_voucher(db, user.tenant_id, data)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    db.commit()
+    return {'recorded': True, 'id': record.id}
 
 
 @app.post("/api/assistant/chat")

@@ -6,4 +6,6 @@ SQLite is the development default. SQLAlchemy can use PostgreSQL through `DATABA
 
 Amounts and unit costs use `NUMERIC` in storage and `Decimal` for financial calculations. Replacement profit remains null where replacement cost was not known when the sale was recorded.
 
+`app/ledger.py` posts balanced journals inside the caller's transaction. Trade endpoints lock the tenant before valuing stock; changes to the rounded inventory carrying value reconcile with the dashboard even for fractional quantities. Party settlement checks the locked party balance. `app/vouchers.py` handles restricted manual entries; `app/account_reports.py` serves authenticated account activity and CSV for a UTC date range. Aggregate statements start at ledger cutover, not at the first historical sale.
+
 Production gaps: hardened refresh/session management, CSRF strategy for cookie auth, RBAC membership model, throttling, audit log, row-level Postgres policy, background jobs, backups, monitoring, and external service adapters are not implemented. The default signed-token secret is for local development only.

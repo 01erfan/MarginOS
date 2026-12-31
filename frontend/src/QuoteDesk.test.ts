@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { checkOffer, normalizeDigits } from './QuoteDesk'
+import { checkOffer } from './QuoteDesk'
+import { normalizeDigits } from './format'
 import type { Product } from './api'
 
 afterEach(() => vi.unstubAllGlobals())

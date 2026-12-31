@@ -4,7 +4,7 @@ Current foundation: tenant-scoped authentication, product catalog, weighted-aver
 
 Next delivery slices:
 
-1. Multiple invoice lines, supplier/customer balances, payment ledger, price history and export/report tests.
+1. Extend the shipped double-entry ledger with multi-line invoices, due dates, invoice allocations, bank reconciliation, fiscal periods and close/reversal approvals. Implement jurisdiction-specific tax rules only after accounting review.
 2. Memberships, roles/permissions, secure session lifecycle, password recovery and audit events.
 3. Invoice upload validation, isolated storage and review/confirmation flow; then OCR provider adapter.
 4. Backend-scoped finance tools and a real LLM adapter with structured outputs, usage caps and provider tests.

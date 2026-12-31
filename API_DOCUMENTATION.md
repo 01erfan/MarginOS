@@ -5,6 +5,11 @@ Interactive OpenAPI docs are available at `/docs` while the backend runs. Busine
 - `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`
 - `GET|POST /api/products`, `PATCH|DELETE /api/products/{id}`
 - `POST /api/purchases`, `POST /api/sales`, `GET /api/sales`
+- Trades accept `payment_method` (`cash` by default, or `credit`). Credit requires `contact_id` for the appropriate customer/supplier in this tenant. Cash trades omit `contact_id`.
+- `GET /api/accounting/summary`, `GET /api/accounting/journals?limit=20&offset=0`: financial statements, party balances and immutable journal history since cutover.
+- `POST /api/accounting/cash`: `kind` (`receipt`, `payment`, `expense`, `capital`), positive `amount`, `description`, and `contact_id` for settlements. A receipt settles AR; a payment settles AP. Requests exceeding the balance are rejected.
+- `POST /api/accounting/vouchers`: `description` and 2–20 balanced `lines` with `account`, `debit` and `credit`. Manual accounts: `cash`, `equity`, `expense`.
+- `GET /api/accounting/ledger` and `/api/accounting/ledger.csv`: specify `account` and optional inclusive UTC `from_date`, `to_date` (`YYYY-MM-DD`).
 - `GET /api/inventory/movements`, `GET /api/dashboard`
 - `POST /api/pricing/check`, `POST /api/scenarios`
 - `GET /api/sales/summary`, `GET /api/analytics/sales-daily`
