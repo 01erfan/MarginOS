@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import ReorderList, { productListLimit } from "./ReorderList";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
@@ -53,6 +54,7 @@ import {
   SaleResult,
   toman,
 } from "./api";
+import { QuoteDesk } from './QuoteDesk';
 
 type Page =
   | "dashboard"
@@ -262,7 +264,7 @@ function App() {
   const [dark, setDark] = useState(false);
   const [search, setSearch] = useState("");
   const [modal, setModal] = useState<
-    "product" | "sale" | "purchase" | "customer" | "supplier" | null
+    "product" | "sale" | "purchase" | "customer" | "supplier" | { purchase: Product } | null
   >(null);
   const [toast, setToast] = useState("");
   const queryClient = useQueryClient();
@@ -301,7 +303,7 @@ function App() {
     queryKey: ["products", productFilter],
     queryFn: () =>
       request<Product[]>(
-        `/api/products?q=${encodeURIComponent(productFilter)}&limit=200`,
+        `/api/products?q=${encodeURIComponent(productFilter)}&limit=${productListLimit}`,
       ),
     enabled: !!token,
   });
@@ -618,6 +620,10 @@ function App() {
           {page === "inventory" && (
             <InventoryPage
               products={products.data ?? []}
+              productStatus={products.status}
+              onPurchase={(purchase) => setModal({ purchase })}
+              productCount={dashboard.data?.product_count}
+              lowStockCount={dashboard.data?.low_stock_count}
               movements={movements.data ?? []}
               inventoryValue={dashboard.data?.inventory_value}
               onPage={setPage}
@@ -657,7 +663,8 @@ function App() {
       </main>
       {modal && (
         <EntryModal
-          type={modal}
+          type={typeof modal === "object" ? "purchase" : modal}
+          purchaseProduct={typeof modal === "object" ? modal.purchase : undefined}
           products={products.data ?? []}
           onClose={() => setModal(null)}
           onSuccess={async (msg) => {
@@ -1378,31 +1385,36 @@ function PurchasesPage({
 
 function InventoryPage({
   products,
+  productStatus,
+  productCount,
+  lowStockCount,
+  onPurchase,
   movements,
   inventoryValue,
   onPage,
 }: {
   products: Product[];
+  productStatus: "pending" | "error" | "success";
+  productCount?: number;
+  lowStockCount?: number;
+  onPurchase: (product: Product) => void;
   movements: InventoryMovement[];
   inventoryValue?: string;
   onPage: (p: Page) => void;
 }) {
-  const low = products.filter(
-    (p) => Number(p.quantity) <= Number(p.min_quantity),
-  );
   return (
     <div className="stack-layout">
       <section className="metric-grid compact-metrics">
         <Metric
           label="کالای فعال"
-          value={numberFa(products.length)}
+          value={numberFa(productCount)}
           note="ثبت‌شده در فضای کاری"
           tone="blue"
         />
         <Metric
-          label="زیر حد سفارش"
-          value={numberFa(low.length)}
-          note="نیازمند بررسی تأمین"
+          label="در حد سفارش یا پایین‌تر"
+          value={numberFa(lowStockCount)}
+          note="در کل فضای کاری"
           tone="amber"
         />
         <Metric
@@ -1418,6 +1430,7 @@ function InventoryPage({
           tone="violet"
         />
       </section>
+      <ReorderList products={products} status={productStatus} onPurchase={onPurchase} />
       <section className="panel list-panel">
         <div className="panel-heading compact">
           <div>
@@ -1576,6 +1589,7 @@ function ContactsPage({
 }
 
 function PricingPage({ products }: { products: Product[] }) {
+  const [selectedId, setSelectedId] = useState<number | null>(null);
   const data = [...products].sort(
     (a, b) =>
       (a.replacement_margin_percent == null
@@ -1585,8 +1599,10 @@ function PricingPage({ products }: { products: Product[] }) {
         ? Infinity
         : Number(b.replacement_margin_percent)),
   );
+  const selected = products.find(p => p.id === selectedId) ?? data[0];
   return (
     <div className="stack-layout">
+      {selected && <QuoteDesk key={selected.id} product={selected} products={products} select={setSelectedId} />}
       <section className="insight-strip">
         <span className="insight-icon">
           <Gauge size={16} />
@@ -1648,7 +1664,7 @@ function PricingPage({ products }: { products: Product[] }) {
                     </td>
                     <td>{toman(p.target_price)}</td>
                     <td>
-                      <StatusBadge product={p} />
+                      <StatusBadge product={p} pricingOnly />
                     </td>
                   </tr>
                 ))}
@@ -2071,11 +2087,13 @@ function SettingsPage({
 
 function EntryModal({
   type,
+  purchaseProduct,
   products,
   onClose,
   onSuccess,
 }: {
   type: "product" | "sale" | "purchase" | "customer" | "supplier";
+  purchaseProduct?: Product;
   products: Product[];
   onClose: () => void;
   onSuccess: (s: string) => void;
@@ -2089,6 +2107,7 @@ function EntryModal({
     cost: "0",
     sale_price: "0",
     discount: "0",
+    ...(purchaseProduct && { product_id: String(purchaseProduct.id), unit_cost: purchaseProduct.cost, quantity: "" }),
   });
   const [error, setError] = useState("");
   const queryClient = useQueryClient();
@@ -2368,8 +2387,8 @@ function Metric({
     </article>
   );
 }
-function StatusBadge({ product }: { product: Product }) {
-  if (Number(product.quantity) <= Number(product.min_quantity))
+function StatusBadge({ product, pricingOnly = false }: { product: Product; pricingOnly?: boolean }) {
+  if (!pricingOnly && Number(product.quantity) <= Number(product.min_quantity))
     return (
       <span className="tag danger">
         <i />
