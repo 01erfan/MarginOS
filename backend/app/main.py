@@ -11,11 +11,13 @@ from typing import Annotated
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, with_config
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
+from typing_extensions import TypedDict
 
 from .finance import money, profit_summary, target_price, weighted_average_cost
+from .assistant import ask_openai
 from .models import Base, Contact, InventoryMovement, Product, Purchase, Sale, SessionLocal, Tenant, User, engine
 from .settings import SECRET_KEY, TOKEN_TTL_SECONDS
 
@@ -115,29 +117,47 @@ class LoginInput(BaseModel):
     password: str
 
 
+Amount = Annotated[Decimal, Field(ge=0, max_digits=18, decimal_places=2)]
+StockQuantity = Annotated[Decimal, Field(ge=0, max_digits=18, decimal_places=3)]
+TransactionQuantity = Annotated[StockQuantity, Field(gt=0)]
+ProductName = Annotated[str, Field(min_length=1, max_length=180)]
+
+
 class ProductInput(BaseModel):
     sku: str = ""
-    name: str = Field(min_length=1, max_length=180)
+    name: ProductName
     category: str = "عمومی"
     unit: str = "عدد"
-    quantity: Decimal = Field(default=Decimal("0"), ge=0)
-    min_quantity: Decimal = Field(default=Decimal("0"), ge=0)
-    cost: Decimal = Field(default=Decimal("0"), ge=0)
-    replacement_cost: Decimal | None = Field(default=None, ge=0)
-    sale_price: Decimal = Field(default=Decimal("0"), ge=0)
+    quantity: StockQuantity = Decimal("0")
+    min_quantity: StockQuantity = Decimal("0")
+    cost: Amount = Decimal("0")
+    replacement_cost: Amount | None = None
+    sale_price: Amount = Decimal("0")
+
+
+@with_config(ConfigDict(extra="forbid"))
+class ProductPatch(TypedDict, total=False):
+    sku: str
+    name: ProductName
+    category: str
+    unit: str
+    min_quantity: StockQuantity
+    cost: Amount
+    replacement_cost: Amount | None
+    sale_price: Amount
 
 
 class SaleInput(BaseModel):
     product_id: int
-    quantity: Decimal = Field(gt=0)
-    sale_price: Decimal = Field(ge=0)
-    discount: Decimal = Field(default=Decimal("0"), ge=0)
+    quantity: TransactionQuantity
+    sale_price: Amount
+    discount: Amount = Decimal("0")
 
 
 class PurchaseInput(BaseModel):
     product_id: int
-    quantity: Decimal = Field(gt=0)
-    unit_cost: Decimal = Field(ge=0)
+    quantity: TransactionQuantity
+    unit_cost: Amount
     supplier: str = ""
 
 
@@ -148,25 +168,41 @@ class ContactInput(BaseModel):
 
 
 class PriceCheckInput(BaseModel):
-    cost: Decimal = Field(ge=0)
-    replacement_cost: Decimal | None = Field(default=None, ge=0)
-    sale_price: Decimal = Field(ge=0)
+    cost: Amount
+    replacement_cost: Amount | None = None
+    sale_price: Amount
     target_margin_percent: Decimal = Field(default=Decimal("15"), ge=0, lt=100)
+
+
+class AssistantMessage(BaseModel):
+    role: str = Field(pattern="^(user|assistant)$")
+    content: str = Field(min_length=1, max_length=4000)
+
+
+class AssistantChatInput(BaseModel):
+    message: str = Field(min_length=1, max_length=2000)
+    history: list[AssistantMessage] = Field(default_factory=list, max_length=12)
+
+
+def pricing_status(replacement_cost: Decimal | None, quantity: Decimal, net_amount: Decimal,
+                   margin: Decimal = Decimal("15")) -> tuple[str, Decimal | None]:
+    if replacement_cost is None:
+        return "insufficient_data", None
+    target = target_price(replacement_cost, margin)
+    if net_amount < quantity * replacement_cost:
+        return "critical", target
+    return ("warning" if net_amount < quantity * target else "safe"), target
 
 
 def product_dict(product: Product) -> dict:
     summary = profit_summary(Decimal("1"), product.sale_price, product.cost, product.replacement_cost)
     replacement_margin = summary["replacement_margin_percent"]
-    if product.replacement_cost is None:
-        pricing_status = "insufficient_data"
-        suggested_price = None
-    else:
-        suggested_price = target_price(product.replacement_cost, Decimal("15"))
-        pricing_status = "critical" if summary["replacement_profit"] < 0 else "warning" if product.sale_price < suggested_price else "safe"
+    status, suggested_price = pricing_status(product.replacement_cost, Decimal("1"), product.sale_price)
     return {"id": product.id, "sku": product.sku, "name": product.name, "category": product.category,
         "unit": product.unit, "quantity": product.quantity, "min_quantity": product.min_quantity,
         "cost": product.cost, "replacement_cost": product.replacement_cost, "sale_price": product.sale_price,
-        "replacement_margin_percent": replacement_margin, "target_price": suggested_price, "pricing_status": pricing_status}
+        "replacement_margin_percent": replacement_margin, "target_price": suggested_price,
+        "pricing_status": status}
 
 
 @app.get("/api/health")
@@ -234,14 +270,13 @@ def create_product(data: ProductInput, user: CurrentUser, db: Database):
 
 
 @app.patch("/api/products/{product_id}", response_class=DecimalJSONResponse)
-def update_product(product_id: int, data: ProductInput, user: CurrentUser, db: Database):
+def update_product(product_id: int, data: ProductPatch, user: CurrentUser, db: Database):
     product = db.scalar(select(Product).where(Product.id == product_id, Product.tenant_id == user.tenant_id,
         Product.deleted_at.is_(None)))
     if not product:
         raise HTTPException(404, "کالا پیدا نشد")
-    for key, value in data.model_dump().items():
-        if key != "quantity":
-            setattr(product, key, value)
+    for key, value in data.items():
+        setattr(product, key, value)
     db.commit()
     db.refresh(product)
     return money_response(product_dict(product))
@@ -297,9 +332,10 @@ def create_sale(data: SaleInput, user: CurrentUser, db: Database):
         quantity=-data.quantity, unit_cost=product.cost, reference="sale"))
     db.flush()
     result = profit_summary(data.quantity, data.sale_price, product.cost, product.replacement_cost, data.discount)
+    status, _ = pricing_status(product.replacement_cost, data.quantity, data.quantity * data.sale_price - data.discount)
     db.commit()
     return created_money_response({"id": sale.id, "product": product.name, "quantity": data.quantity, **result,
-        "stock": product.quantity, "pricing_status": "critical" if result["replacement_profit"] is not None and result["replacement_profit"] < 0 else "safe"})
+        "stock": product.quantity, "pricing_status": status})
 
 
 @app.get("/api/sales", response_class=DecimalJSONResponse)
@@ -328,13 +364,17 @@ def sales_summary(user: CurrentUser, db: Database):
 
 @app.get("/api/analytics/sales-daily", response_class=DecimalJSONResponse)
 def daily_sales(user: CurrentUser, db: Database, limit: int = 31):
-    sales = db.scalars(select(Sale).where(Sale.tenant_id == user.tenant_id).order_by(Sale.created_at.desc()).limit(min(max(limit, 1) * 100, 5000))).all()
+    limit = min(max(limit, 1), 366)
+    sales = db.scalars(select(Sale).where(Sale.tenant_id == user.tenant_id)
+        .order_by(Sale.created_at.desc()).execution_options(yield_per=500))
     by_day: dict[str, Decimal] = {}
     for sale in sales:
         day = sale.created_at.date().isoformat()
+        if day not in by_day and len(by_day) == limit:
+            break
         by_day[day] = by_day.get(day, Decimal("0")) + profit_summary(
             sale.quantity, sale.sale_price, sale.historical_cost, sale.replacement_cost, sale.discount)["net_revenue"]
-    return money_response([{"date": day, "net_revenue": money(total)} for day, total in sorted(by_day.items())][-min(max(limit, 1), 366):])
+    return money_response([{"date": day, "net_revenue": money(total)} for day, total in sorted(by_day.items())])
 
 
 @app.get("/api/inventory/movements", response_class=DecimalJSONResponse)
@@ -366,26 +406,25 @@ def dashboard(user: CurrentUser, db: Database):
 @app.post("/api/pricing/check", response_class=DecimalJSONResponse)
 def pricing_check(data: PriceCheckInput, user: CurrentUser):
     try:
-        suggested = target_price(data.replacement_cost if data.replacement_cost is not None else data.cost,
-                                data.target_margin_percent)
+        status, suggested = pricing_status(data.replacement_cost, Decimal("1"), data.sale_price, data.target_margin_percent)
+        if suggested is None:
+            suggested = target_price(data.cost, data.target_margin_percent)
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     summary = profit_summary(Decimal("1"), data.sale_price, data.cost, data.replacement_cost)
-    if data.replacement_cost is None:
-        status, reason = "insufficient_data", "هزینه جایگزینی ثبت نشده؛ ریسک جایگزینی قابل محاسبه نیست."
-    elif summary["replacement_profit"] < 0:
-        status, reason = "critical", "قیمت فروش از هزینه جایگزینی کمتر است."
-    elif data.sale_price < suggested:
-        status, reason = "warning", "قیمت فروش از قیمت لازم برای حاشیه سود هدف کمتر است."
-    else:
-        status, reason = "safe", "قیمت فروش حاشیه سود هدف را پوشش می‌دهد."
+    reason = {"insufficient_data": "هزینه جایگزینی ثبت نشده؛ ریسک جایگزینی قابل محاسبه نیست.",
+        "critical": "قیمت فروش از هزینه جایگزینی کمتر است.",
+        "warning": "قیمت فروش از قیمت لازم برای حاشیه سود هدف کمتر است.",
+        "safe": "قیمت فروش حاشیه سود هدف را پوشش می‌دهد."}[status]
     return money_response({**summary, "target_price": suggested, "status": status, "reason": reason})
 
 
 @app.post("/api/scenarios", response_class=DecimalJSONResponse)
 def scenario(data: PriceCheckInput, user: CurrentUser, purchase_increase_percent: Decimal = Decimal("0"),
              sale_change_percent: Decimal = Decimal("0")):
-    base_cost = data.replacement_cost if data.replacement_cost is not None else data.cost
+    base_cost = data.replacement_cost
+    if base_cost is None:
+        raise HTTPException(422, "برای محاسبه سناریو هزینه جایگزینی لازم است")
     base = profit_summary(Decimal("1"), data.sale_price, data.cost, base_cost)
     changed_cost = money(base_cost * (Decimal("1") + purchase_increase_percent / 100))
     changed_sale = money(data.sale_price * (Decimal("1") + sale_change_percent / 100))
@@ -417,6 +456,12 @@ def create_contact(kind: str, data: ContactInput, user: CurrentUser, db: Databas
 
 @app.get("/api/assistant/status")
 def assistant_status(user: CurrentUser):
-    configured = bool(os.getenv("OPENAI_API_KEY"))
-    return {"provider": "openai" if configured else "disabled", "configured": configured, "available": False,
-        "message": "اتصال واقعی و ابزارهای امن پاسخ‌گویی AI هنوز در این نسخه پیاده‌سازی نشده‌اند."}
+    configured = bool(os.getenv("OPENAI_API_KEY", "").strip())
+    return {"provider": "openai" if configured else "disabled", "configured": configured, "available": configured,
+        "model": os.getenv("OPENAI_MODEL", "gpt-4o-mini") if configured else None,
+        "message": "دستیار OpenAI آمادهٔ پاسخ‌گویی با داده‌های فضای کاری شماست." if configured else "دستیار هوشمند فعال نیست؛ OPENAI_API_KEY در Backend تنظیم نشده است."}
+
+
+@app.post("/api/assistant/chat")
+def assistant_chat(data: AssistantChatInput, user: CurrentUser, db: Database):
+    return ask_openai(data.message.strip(), [message.model_dump() for message in data.history], db, user)

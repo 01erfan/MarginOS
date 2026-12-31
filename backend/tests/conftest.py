@@ -23,6 +23,7 @@ def client():
 
     app.dependency_overrides[db_session] = override_db
     with TestClient(app) as test_client:
+        test_client.test_session_factory = test_session
         yield test_client
     app.dependency_overrides.clear()
     Base.metadata.drop_all(engine)

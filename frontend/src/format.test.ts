@@ -11,6 +11,10 @@ describe('Persian financial display', () => {
     expect(numberFa(undefined)).toBe('—')
   })
 
+  it('preserves fractional Toman beyond JavaScript safe integers', () => {
+    expect(toman('9999999999999999.99')).toBe('۹٬۹۹۹٬۹۹۹٬۹۹۹٬۹۹۹٬۹۹۹٫۹۹ تومان')
+  })
+
   it('supports fractional quantities for inventory', () => {
     expect(numberFa(2.75, 2)).toBe('۲٫۷۵')
   })

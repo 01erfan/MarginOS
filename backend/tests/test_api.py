@@ -65,3 +65,70 @@ def test_pricing_check_and_scenario_use_decimal_strings(client):
     result = client.post("/api/scenarios?purchase_increase_percent=20", headers=headers, json=payload)
     assert result.status_code == 200
     assert result.json()["after_profit"] == "-2800000.00"
+
+
+def test_assistant_reports_missing_server_api_key(client, monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    headers = account(client, "assistant-no-key@example.com")
+    status = client.get("/api/assistant/status", headers=headers)
+    assert status.json()["available"] is False
+    response = client.post("/api/assistant/chat", headers=headers, json={"message": "سودم چقدر است؟"})
+    assert response.status_code == 503
+
+
+def test_assistant_financial_tools_are_tenant_scoped(client):
+    from decimal import Decimal
+
+    from app.assistant import execute_tool
+    from app.models import Product, User
+
+    headers = account(client, "assistant-tools@example.com")
+    client.post("/api/products", headers=headers, json={"name": "کالای فضای اول", "quantity": "1",
+        "cost": "10", "replacement_cost": "12", "sale_price": "11"})
+    db = client.test_session_factory()
+    try:
+        owner = db.query(User).filter(User.email.like("%assistant-tools@example.com")).one()
+        other = Product(tenant_id=owner.tenant_id + 100000, name="نباید نمایش داده شود", sku="PRIVATE",
+            quantity=Decimal("0"), min_quantity=Decimal("1"), cost=Decimal("1"),
+            replacement_cost=Decimal("2"), sale_price=Decimal("1"))
+        db.add(other)
+        db.commit()
+        result = execute_tool("low_stock_products", {}, db, owner)
+        assert result["count"] == 0
+        assert all(row["name"] != other.name for row in result["products"])
+    finally:
+        db.close()
+
+
+def test_assistant_tool_call_roundtrip_uses_decimal_tool_output(client, monkeypatch):
+    from types import SimpleNamespace
+
+    import app.assistant as assistant
+    from app.models import User
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    headers = account(client, "assistant-roundtrip@example.com")
+    client.post("/api/products", headers=headers, json={"name": "کالای دستیار", "quantity": "1",
+        "cost": "10", "replacement_cost": "12", "sale_price": "15"})
+    owner = client.test_session_factory().query(User).filter(User.email.like("%assistant-roundtrip@example.com")).one()
+    db = client.test_session_factory()
+
+    tool_call = SimpleNamespace(id="call_1", function=SimpleNamespace(name="product_profit", arguments='{"product_name":"کالای دستیار"}'))
+    tool_message = SimpleNamespace(tool_calls=[tool_call], content=None, model_dump=lambda exclude_none=True: {
+        "role": "assistant", "tool_calls": [{"id": "call_1", "type": "function", "function": {
+            "name": "product_profit", "arguments": '{"product_name":"کالای دستیار"}'}}]})
+    final_message = SimpleNamespace(tool_calls=None, content="سود تاریخی ۵ تومان و سود جایگزینی ۳ تومان است.")
+    first = SimpleNamespace(choices=[SimpleNamespace(message=tool_message)])
+    final = SimpleNamespace(choices=[SimpleNamespace(message=final_message)])
+    class FakeCompletions:
+        def __init__(self): self.responses = [first, final]
+        def create(self, **kwargs): return self.responses.pop(0)
+    class FakeClient:
+        def __init__(self, **kwargs): self.chat = SimpleNamespace(completions=FakeCompletions())
+    monkeypatch.setattr(assistant, "OpenAI", FakeClient)
+    try:
+        result = assistant.ask_openai("سود این کالا چقدر است؟", [], db, owner)
+        assert "سود تاریخی" in result["answer"]
+        assert result["sources"] == ["tenant product; backend Decimal profit engine"]
+    finally:
+        db.close()

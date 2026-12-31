@@ -6,6 +6,10 @@ export type Dashboard = { sales_total: string; historical_profit: string; replac
 export type SaleResult = { id: number; product: string; historical_profit: string; replacement_profit: string | null; net_revenue: string; created_at?: string }
 export type InventoryMovement = { id: number; product_id: number; kind: string; quantity: string; unit_cost: string; reference: string; created_at: string }
 
+export class ApiError extends Error {
+  constructor(public readonly status: number, message: string) { super(message) }
+}
+
 export async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = localStorage.getItem('marginos-token')
   const response = await fetch(`${API}${path}`, { ...options, headers: {
@@ -13,7 +17,16 @@ export async function request<T>(path: string, options: RequestInit = {}): Promi
   } })
   if (!response.ok) {
     const body = await response.json().catch(() => null)
-    throw new Error(body?.detail ?? `خطای ارتباط با سرور (${response.status})`)
+    if (typeof body?.detail === 'string') throw new ApiError(response.status, body.detail)
+    if (Array.isArray(body?.detail)) {
+      const fields: Record<string, string> = { name: 'نام', business_name: 'نام کسب‌وکار', email: 'ایمیل', password: 'رمز عبور', quantity: 'تعداد', sale_price: 'قیمت فروش', unit_cost: 'قیمت خرید', discount: 'تخفیف', replacement_cost: 'هزینه جایگزینی', min_quantity: 'حد سفارش', cost: 'بهای خرید', message: 'پیام' }
+      const labels = body.detail.flatMap((issue: {loc?: string[]}) => {
+        const field = issue?.loc?.at(-1)
+        return field && fields[field] ? [fields[field]] : []
+      })
+      throw new ApiError(response.status, labels.length ? `مقدار نامعتبر: ${[...new Set(labels)].join('، ')}` : 'اطلاعات واردشده معتبر نیست.')
+    }
+    throw new ApiError(response.status, `خطای ارتباط با سرور (${response.status})`)
   }
   if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
