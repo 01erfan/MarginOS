@@ -35,6 +35,7 @@ import {
   X,
 } from "lucide-react";
 import { SalesTrend } from './SalesTrend';
+import HomeScreen from './HomeScreen';
 import {
   CriticalProduct,
   ApiError,
@@ -229,6 +230,7 @@ function AuthScreen({ onAuth }: { onAuth: (business: string) => void }) {
             <ArrowLeft size={16} />
           </button>
         </form>
+        <HomeScreen />
         <div className="auth-switch">
           {isRegister ? "از قبل حساب داری؟" : "حساب کاربری نداری؟"}{" "}
           <button
@@ -467,6 +469,7 @@ function Workspace({ token, logout, toast, notify }: {
             </div>
           </div>
           <div className="topbar-actions">
+            <HomeScreen compact />
             <div className="today-pill" title={healthLabel}>
               <span className="status-dot" style={healthy ? undefined : { background: health.isPending ? "var(--muted)" : "#c44", boxShadow: "none" }} /> {healthLabel}
               <span className="pill-divider" /> {today.toLocaleDateString("fa-IR-u-ca-persian", { dateStyle: "long" })}
