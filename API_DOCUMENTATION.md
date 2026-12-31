@@ -3,6 +3,7 @@
 Interactive OpenAPI docs are available at `/docs` while the backend runs. Business APIs require `Authorization: Bearer <access_token>`.
 
 - `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`
+- `GET /api/auth/me` includes `is_platform_admin`. `GET /api/admin/users?q=...&limit=25&offset=0` is exclusively for the server-provisioned `PlatformAdmin` role. Search matches literal text in an email or business name. The result contains `total` and `users` (ID, tenant ID, email, role, business name), not financial records or authentication data. Anonymous requests receive 401, tenant owners receive 403.
 - `GET|POST /api/products`, `PATCH|DELETE /api/products/{id}`
 - `POST /api/purchases`, `POST /api/sales`, `GET /api/sales`
 - Trades accept `payment_method` (`cash` by default, or `credit`). Credit requires `contact_id` for the appropriate customer/supplier in this tenant. Cash trades omit `contact_id`.

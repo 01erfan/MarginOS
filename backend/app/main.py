@@ -12,7 +12,7 @@ from typing import Annotated, Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, with_config
-from sqlalchemy import select, text, update
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.orm import Session
 from typing_extensions import TypedDict
 
@@ -23,6 +23,7 @@ from .account_reports import create_account_reports_router
 from .vouchers import VoucherCreate, create_voucher
 from .models import Base, Contact, InventoryMovement, Product, Purchase, Sale, SessionLocal, Tenant, User, engine
 from .settings import SECRET_KEY, TOKEN_TTL_SECONDS
+from .platform_admin import PLATFORM_ROLE
 
 class DecimalJSONResponse(Response):
     media_type = "application/json"
@@ -78,9 +79,14 @@ def verify_password(password: str, encoded: str) -> bool:
         return False
 
 
+def _credential_version(user: User) -> str:
+    # A new password gets a new random salt. Never include the verifier in a token.
+    return base64.urlsafe_b64encode(base64.urlsafe_b64decode(user.password_hash)[:16]).decode()
+
+
 def issue_token(user: User) -> str:
     payload = base64.urlsafe_b64encode(json.dumps({"sub": user.id, "tenant": user.tenant_id,
-        "exp": int(time.time()) + TOKEN_TTL_SECONDS}, separators=(",", ":")).encode()).decode().rstrip("=")
+        "version": _credential_version(user), "exp": int(time.time()) + TOKEN_TTL_SECONDS}, separators=(",", ":")).encode()).decode().rstrip("=")
     signature = hmac.new(SECRET_KEY.encode(), payload.encode(), hashlib.sha256).digest()
     return payload + "." + base64.urlsafe_b64encode(signature).decode().rstrip("=")
 
@@ -98,7 +104,7 @@ def authenticated_user(authorization: Annotated[str | None, Header()] = None,
         if data["exp"] < time.time():
             raise ValueError
         user = db.get(User, int(data["sub"]))
-        if user is None or user.tenant_id != int(data["tenant"]):
+        if user is None or user.tenant_id != int(data["tenant"]) or data.get('version') != _credential_version(user):
             raise ValueError
         return user
     except (ValueError, KeyError, TypeError, json.JSONDecodeError):
@@ -287,7 +293,24 @@ def login(data: LoginInput, db: Database):
 @app.get("/api/auth/me")
 def me(user: CurrentUser, db: Database):
     tenant = db.get(Tenant, user.tenant_id)
-    return {"email": user.email, "role": user.role, "business_name": tenant.name if tenant else ""}
+    return {"email": user.email, "role": user.role, "business_name": tenant.name if tenant else "",
+            "is_platform_admin": user.role == PLATFORM_ROLE}
+
+
+@app.get('/api/admin/users')
+def platform_users(user: CurrentUser, db: Database, q: Annotated[str, Query(max_length=160)] = '',
+                   limit: Annotated[int, Query(ge=1, le=100)] = 25, offset: Annotated[int, Query(ge=0)] = 0):
+    if user.role != PLATFORM_ROLE:
+        raise HTTPException(403, 'این بخش فقط برای مدیر سامانه است')
+    stmt = select(User.id, User.email, User.role, User.tenant_id, Tenant.name.label('business_name')).join(
+        Tenant, Tenant.id == User.tenant_id)
+    term = q.strip()
+    if term:
+        stmt = stmt.where(or_(User.email.icontains(term, autoescape=True), Tenant.name.icontains(term, autoescape=True)))
+    total = db.scalar(select(func.count()).select_from(stmt.subquery()))
+    rows = db.execute(stmt.order_by(User.id).offset(offset).limit(limit)).mappings()
+    return DecimalJSONResponse({'total': total, 'users': [dict(row) for row in rows]},
+                               headers={'Cache-Control': 'private, no-store'})
 
 
 @app.get("/api/products")

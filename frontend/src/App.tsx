@@ -47,6 +47,7 @@ import {
 } from "./api";
 import { QuoteDesk } from './QuoteDesk';
 import FinancePage from './FinancePage';
+import AdminUsers from './AdminUsers';
 import { PartySelect, selectedContact, settlement, useContacts } from './AccountingContacts';
 
 type Page =
@@ -61,6 +62,7 @@ type Page =
   | "reports"
   | "assistant"
   | "finance"
+  | "adminUsers"
   | "settings";
 const navGroups = [
   {
@@ -102,6 +104,7 @@ const titles: Record<Page, string> = {
   reports: "گزارش‌ها",
   assistant: "دستیار کسب‌وکار",
   finance: "مالی و نقدینگی",
+  adminUsers: "کاربران سامانه",
   settings: "تنظیمات کسب‌وکار",
 };
 type Dashboard = {
@@ -115,7 +118,7 @@ type Dashboard = {
   product_count: number;
   sale_count: number;
 };
-type Profile = { email: string; role: string; business_name: string };
+type Profile = { email: string; role: string; business_name: string; is_platform_admin: boolean };
 type SalesSummary = {
   sale_count: number;
   net_revenue: string;
@@ -251,32 +254,62 @@ function App() {
   const [token, setToken] = useState(() =>
     localStorage.getItem("marginos-token"),
   );
-  const [page, setPage] = useState<Page>("dashboard");
+  const queryClient = useQueryClient();
+  const [toast, setToast] = useState("");
+  useEffect(() => {
+    function syncSession(event: StorageEvent) {
+      if (event.key !== null && event.key !== "marginos-token") return;
+      const current = localStorage.getItem("marginos-token");
+      if (current === token) return;
+      queryClient.clear();
+      setToast("");
+      setToken(current);
+    }
+    window.addEventListener("storage", syncSession);
+    return () => window.removeEventListener("storage", syncSession);
+  }, [token, queryClient]);
+  const logout = () => {
+    localStorage.removeItem("marginos-token");
+    localStorage.removeItem("marginos-business");
+    queryClient.clear();
+    setToast("");
+    setToken(null);
+  };
+  const notify = (message: string) => {
+    setToast(message);
+    window.setTimeout(() => setToast(""), 3200);
+  };
+  if (!token) return <AuthScreen onAuth={name => {
+    setToken(localStorage.getItem("marginos-token"));
+    notify(`فضای ${name} آماده است`);
+  }} />;
+  return <Workspace key={token} token={token} logout={logout} toast={toast} notify={notify} />;
+}
+
+function Workspace({ token, logout, toast, notify }: {
+  token: string; logout: () => void; toast: string; notify: (message: string) => void;
+}) {
+  const [selectedPage, setPage] = useState<Page>("dashboard");
   const [mobileNav, setMobileNav] = useState(false);
   const [dark, setDark] = useState(false);
   const [search, setSearch] = useState("");
   const [modal, setModal] = useState<
     "product" | "sale" | "purchase" | "customer" | "supplier" | { purchase: Product } | null
   >(null);
-  const [toast, setToast] = useState("");
   const queryClient = useQueryClient();
   const me = useQuery({
     queryKey: ["me"],
-    queryFn: () => request<Profile>("/api/auth/me"),
+    queryFn: ({ signal }) => request<Profile>("/api/auth/me", { signal }),
     enabled: !!token,
   });
   const business = me.data?.business_name ?? "";
+  const platformAdmin = me.isSuccess && me.data.is_platform_admin === true && localStorage.getItem('marginos-token') === token;
+  const page = selectedPage === "adminUsers" && !platformAdmin ? "dashboard" : selectedPage;
   useEffect(() => {
     if (token && me.error instanceof ApiError && me.error.status === 401 && localStorage.getItem('marginos-token') === token) {
-      localStorage.removeItem('marginos-token');
-      localStorage.removeItem('marginos-business');
-      setToken(null);
-      setModal(null);
-      setSearch('');
-      setPage('dashboard');
-      queryClient.clear();
+      logout();
     }
-  }, [me.error, token, queryClient]);
+  }, [me.error, token, logout]);
   const health = useQuery({
     queryKey: ["health"],
     queryFn: () => request<{ status: string }>("/api/health"),
@@ -314,25 +347,6 @@ function App() {
     queryFn: () => request<InventoryMovement[]>("/api/inventory/movements"),
     enabled: !!token,
   });
-  const logout = () => {
-    localStorage.removeItem("marginos-token");
-    localStorage.removeItem("marginos-business");
-    setToken(null);
-    setSearch("");
-    setModal(null);
-    setPage("dashboard");
-    queryClient.clear();
-  };
-  const notify = (message: string) => {
-    setToast(message);
-    window.setTimeout(() => setToast(""), 3200);
-  };
-  const authSuccess = (name: string) => {
-    setToken(localStorage.getItem("marginos-token"));
-    notify(`فضای ${name} آماده است`);
-  };
-
-  if (!token) return <AuthScreen onAuth={authSuccess} />;
   const today = new Date();
   return (
     <div className={`app-shell ${dark ? "dark" : ""}`} dir="rtl">
@@ -401,6 +415,10 @@ function App() {
           ))}
           <div className="nav-group">
             <span className="nav-label">حساب کاربری</span>
+            {platformAdmin && <button className={`nav-item ${page === "adminUsers" ? "active" : ""}`}
+              onClick={() => { setPage("adminUsers"); setMobileNav(false); }}>
+              <ShieldCheck size={17} /><span>{titles.adminUsers}</span>
+            </button>}
             <button
               className={`nav-item ${page === "settings" ? "active" : ""}`}
               onClick={() => setPage("settings")}
@@ -634,6 +652,7 @@ function App() {
           )}
           {page === "assistant" && <AssistantPage />}
           {page === "finance" && <FinancePage />}
+          {page === "adminUsers" && <AdminUsers token={token} />}
           {page === "settings" && (
             <SettingsPage
               profile={me.data}
@@ -694,6 +713,7 @@ function pageDescription(page: Page) {
       reports: "گزارش‌ها بر اساس داده‌های واقعی ثبت‌شده در کسب‌وکار.",
       assistant: "برای تحلیل داده‌های واقعی کسب‌وکارت آماده است.",
       finance: "صورت‌های مالی، ماندهٔ طرف حساب‌ها و اسناد این کسب‌وکار.",
+      adminUsers: "فهرست کاربران همهٔ کسب‌وکارها، فقط برای مشاهده.",
       settings: "اطلاعات و وضعیت اتصال فضای کاری.",
     } as Record<string, string>
   )[page];
