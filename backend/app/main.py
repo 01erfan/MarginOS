@@ -1,0 +1,422 @@
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import time
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Annotated
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Response
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select, text
+from sqlalchemy.orm import Session
+
+from .finance import money, profit_summary, target_price, weighted_average_cost
+from .models import Base, Contact, InventoryMovement, Product, Purchase, Sale, SessionLocal, Tenant, User, engine
+from .settings import SECRET_KEY, TOKEN_TTL_SECONDS
+
+class DecimalJSONResponse(Response):
+    media_type = "application/json"
+
+    def render(self, content) -> bytes:
+        def convert(value):
+            if isinstance(value, Decimal):
+                return format(value, "f")
+            if isinstance(value, (datetime, date)):
+                return value.isoformat()
+            if isinstance(value, dict):
+                return {key: convert(item) for key, item in value.items()}
+            if isinstance(value, (list, tuple)):
+                return [convert(item) for item in value]
+            return value
+
+        return json.dumps(convert(content), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def money_response(content):
+    return DecimalJSONResponse(content=content)
+
+
+def created_money_response(content):
+    return DecimalJSONResponse(content=content, status_code=201)
+
+
+app = FastAPI(title="MarginOS API", version="0.1.0", description="API مدیریت سود، موجودی و فروش",
+              default_response_class=DecimalJSONResponse)
+app.add_middleware(CORSMiddleware, allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:5173").split(","),
+                   allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+
+
+def db_session():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def hash_password(password: str) -> str:
+    salt = os.urandom(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 310_000)
+    return base64.urlsafe_b64encode(salt + digest).decode()
+
+
+def verify_password(password: str, encoded: str) -> bool:
+    try:
+        raw = base64.urlsafe_b64decode(encoded.encode())
+        return hmac.compare_digest(raw[16:], hashlib.pbkdf2_hmac("sha256", password.encode(), raw[:16], 310_000))
+    except (ValueError, TypeError):
+        return False
+
+
+def issue_token(user: User) -> str:
+    payload = base64.urlsafe_b64encode(json.dumps({"sub": user.id, "tenant": user.tenant_id,
+        "exp": int(time.time()) + TOKEN_TTL_SECONDS}, separators=(",", ":")).encode()).decode().rstrip("=")
+    signature = hmac.new(SECRET_KEY.encode(), payload.encode(), hashlib.sha256).digest()
+    return payload + "." + base64.urlsafe_b64encode(signature).decode().rstrip("=")
+
+
+def authenticated_user(authorization: Annotated[str | None, Header()] = None,
+                       db: Session = Depends(db_session)) -> User:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(401, "برای ادامه وارد حساب شوید")
+    try:
+        payload, signature = authorization[7:].split(".", 1)
+        expected = base64.urlsafe_b64encode(hmac.new(SECRET_KEY.encode(), payload.encode(), hashlib.sha256).digest()).decode().rstrip("=")
+        if not hmac.compare_digest(signature, expected):
+            raise ValueError
+        data = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        if data["exp"] < time.time():
+            raise ValueError
+        user = db.get(User, int(data["sub"]))
+        if user is None or user.tenant_id != int(data["tenant"]):
+            raise ValueError
+        return user
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+        raise HTTPException(401, "نشست نامعتبر یا منقضی شده است")
+
+
+CurrentUser = Annotated[User, Depends(authenticated_user)]
+Database = Annotated[Session, Depends(db_session)]
+
+
+class RegisterInput(BaseModel):
+    business_name: str = Field(min_length=2, max_length=160)
+    email: str = Field(min_length=5, max_length=255)
+    password: str = Field(min_length=10, max_length=128)
+
+
+class LoginInput(BaseModel):
+    email: str
+    password: str
+
+
+class ProductInput(BaseModel):
+    sku: str = ""
+    name: str = Field(min_length=1, max_length=180)
+    category: str = "عمومی"
+    unit: str = "عدد"
+    quantity: Decimal = Field(default=Decimal("0"), ge=0)
+    min_quantity: Decimal = Field(default=Decimal("0"), ge=0)
+    cost: Decimal = Field(default=Decimal("0"), ge=0)
+    replacement_cost: Decimal | None = Field(default=None, ge=0)
+    sale_price: Decimal = Field(default=Decimal("0"), ge=0)
+
+
+class SaleInput(BaseModel):
+    product_id: int
+    quantity: Decimal = Field(gt=0)
+    sale_price: Decimal = Field(ge=0)
+    discount: Decimal = Field(default=Decimal("0"), ge=0)
+
+
+class PurchaseInput(BaseModel):
+    product_id: int
+    quantity: Decimal = Field(gt=0)
+    unit_cost: Decimal = Field(ge=0)
+    supplier: str = ""
+
+
+class ContactInput(BaseModel):
+    name: str = Field(min_length=1, max_length=180)
+    phone: str = ""
+    notes: str = ""
+
+
+class PriceCheckInput(BaseModel):
+    cost: Decimal = Field(ge=0)
+    replacement_cost: Decimal | None = Field(default=None, ge=0)
+    sale_price: Decimal = Field(ge=0)
+    target_margin_percent: Decimal = Field(default=Decimal("15"), ge=0, lt=100)
+
+
+def product_dict(product: Product) -> dict:
+    summary = profit_summary(Decimal("1"), product.sale_price, product.cost, product.replacement_cost)
+    replacement_margin = summary["replacement_margin_percent"]
+    if product.replacement_cost is None:
+        pricing_status = "insufficient_data"
+        suggested_price = None
+    else:
+        suggested_price = target_price(product.replacement_cost, Decimal("15"))
+        pricing_status = "critical" if summary["replacement_profit"] < 0 else "warning" if product.sale_price < suggested_price else "safe"
+    return {"id": product.id, "sku": product.sku, "name": product.name, "category": product.category,
+        "unit": product.unit, "quantity": product.quantity, "min_quantity": product.min_quantity,
+        "cost": product.cost, "replacement_cost": product.replacement_cost, "sale_price": product.sale_price,
+        "replacement_margin_percent": replacement_margin, "target_price": suggested_price, "pricing_status": pricing_status}
+
+
+@app.get("/api/health")
+def health(db: Database):
+    db.execute(text("SELECT 1"))
+    return {"status": "ok", "service": "marginos-api"}
+
+
+@app.post("/api/auth/register", status_code=201)
+def register(data: RegisterInput, db: Database):
+    email = data.email.strip().lower()
+    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+        raise HTTPException(422, "ایمیل معتبر نیست")
+    if db.scalar(select(User).where(User.email == email)):
+        raise HTTPException(409, "این ایمیل قبلاً ثبت شده است")
+    tenant = Tenant(name=data.business_name.strip())
+    db.add(tenant)
+    db.flush()
+    user = User(tenant_id=tenant.id, email=email, password_hash=hash_password(data.password), role="Owner")
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return {"access_token": issue_token(user), "token_type": "bearer", "email": user.email,
+            "business_name": tenant.name, "role": user.role}
+
+
+@app.post("/api/auth/login")
+def login(data: LoginInput, db: Database):
+    user = db.scalar(select(User).where(User.email == data.email.strip().lower()))
+    if not user or not verify_password(data.password, user.password_hash):
+        raise HTTPException(401, "ایمیل یا رمز عبور نادرست است")
+    tenant = db.get(Tenant, user.tenant_id)
+    return {"access_token": issue_token(user), "token_type": "bearer", "email": user.email,
+            "business_name": tenant.name if tenant else "", "role": user.role}
+
+
+@app.get("/api/auth/me")
+def me(user: CurrentUser, db: Database):
+    tenant = db.get(Tenant, user.tenant_id)
+    return {"email": user.email, "role": user.role, "business_name": tenant.name if tenant else ""}
+
+
+@app.get("/api/products")
+def list_products(user: CurrentUser, db: Database, q: str = "", limit: int = 100, offset: int = 0):
+    limit = min(max(limit, 1), 200)
+    stmt = select(Product).where(Product.tenant_id == user.tenant_id, Product.deleted_at.is_(None))
+    if q.strip():
+        pattern = f"%{q.strip()}%"
+        stmt = stmt.where(Product.name.ilike(pattern) | Product.sku.ilike(pattern))
+    products = db.scalars(stmt.order_by(Product.name).offset(offset).limit(limit)).all()
+    return money_response([product_dict(p) for p in products])
+
+
+@app.post("/api/products", status_code=201, response_class=DecimalJSONResponse)
+def create_product(data: ProductInput, user: CurrentUser, db: Database):
+    product = Product(tenant_id=user.tenant_id, **data.model_dump())
+    db.add(product)
+    db.flush()
+    if product.quantity > 0:
+        db.add(InventoryMovement(tenant_id=user.tenant_id, product_id=product.id,
+            kind="opening", quantity=product.quantity, unit_cost=product.cost, reference="initial-stock"))
+    db.commit()
+    db.refresh(product)
+    return created_money_response(product_dict(product))
+
+
+@app.patch("/api/products/{product_id}", response_class=DecimalJSONResponse)
+def update_product(product_id: int, data: ProductInput, user: CurrentUser, db: Database):
+    product = db.scalar(select(Product).where(Product.id == product_id, Product.tenant_id == user.tenant_id,
+        Product.deleted_at.is_(None)))
+    if not product:
+        raise HTTPException(404, "کالا پیدا نشد")
+    for key, value in data.model_dump().items():
+        if key != "quantity":
+            setattr(product, key, value)
+    db.commit()
+    db.refresh(product)
+    return money_response(product_dict(product))
+
+
+@app.delete("/api/products/{product_id}", status_code=204)
+def delete_product(product_id: int, user: CurrentUser, db: Database):
+    from datetime import datetime, timezone
+    product = db.scalar(select(Product).where(Product.id == product_id, Product.tenant_id == user.tenant_id,
+        Product.deleted_at.is_(None)))
+    if not product:
+        raise HTTPException(404, "کالا پیدا نشد")
+    product.deleted_at = datetime.now(timezone.utc)
+    db.commit()
+
+
+@app.post("/api/purchases", status_code=201, response_class=DecimalJSONResponse)
+def create_purchase(data: PurchaseInput, user: CurrentUser, db: Database):
+    product = db.scalar(select(Product).where(Product.id == data.product_id, Product.tenant_id == user.tenant_id,
+        Product.deleted_at.is_(None)).with_for_update())
+    if not product:
+        raise HTTPException(404, "کالا پیدا نشد")
+    purchase = Purchase(tenant_id=user.tenant_id, **data.model_dump())
+    previous_quantity = product.quantity
+    product.cost = weighted_average_cost(previous_quantity, product.cost, data.quantity, data.unit_cost)
+    product.quantity += data.quantity
+    product.replacement_cost = data.unit_cost
+    db.add(purchase)
+    db.add(InventoryMovement(tenant_id=user.tenant_id, product_id=product.id, kind="purchase",
+        quantity=data.quantity, unit_cost=data.unit_cost, reference=data.supplier))
+    db.commit()
+    db.refresh(purchase)
+    return created_money_response({"id": purchase.id, "product_id": product.id, "quantity": purchase.quantity,
+        "unit_cost": purchase.unit_cost, "weighted_average_cost": product.cost, "stock": product.quantity})
+
+
+@app.post("/api/sales", status_code=201, response_class=DecimalJSONResponse)
+def create_sale(data: SaleInput, user: CurrentUser, db: Database):
+    product = db.scalar(select(Product).where(Product.id == data.product_id, Product.tenant_id == user.tenant_id,
+        Product.deleted_at.is_(None)).with_for_update())
+    if not product:
+        raise HTTPException(404, "کالا پیدا نشد")
+    if product.quantity < data.quantity:
+        raise HTTPException(409, "موجودی برای این فروش کافی نیست")
+    if data.discount > data.quantity * data.sale_price:
+        raise HTTPException(422, "تخفیف نمی‌تواند از مبلغ فروش بیشتر باشد")
+    sale = Sale(tenant_id=user.tenant_id, product_id=product.id, quantity=data.quantity,
+        sale_price=data.sale_price, historical_cost=product.cost, replacement_cost=product.replacement_cost,
+        discount=data.discount)
+    product.quantity -= data.quantity
+    db.add(sale)
+    db.add(InventoryMovement(tenant_id=user.tenant_id, product_id=product.id, kind="sale",
+        quantity=-data.quantity, unit_cost=product.cost, reference="sale"))
+    db.flush()
+    result = profit_summary(data.quantity, data.sale_price, product.cost, product.replacement_cost, data.discount)
+    db.commit()
+    return created_money_response({"id": sale.id, "product": product.name, "quantity": data.quantity, **result,
+        "stock": product.quantity, "pricing_status": "critical" if result["replacement_profit"] is not None and result["replacement_profit"] < 0 else "safe"})
+
+
+@app.get("/api/sales", response_class=DecimalJSONResponse)
+def list_sales(user: CurrentUser, db: Database, limit: int = 50):
+    sales = db.scalars(select(Sale).where(Sale.tenant_id == user.tenant_id).order_by(Sale.created_at.desc()).limit(min(limit, 200))).all()
+    result = []
+    for sale in sales:
+        product = db.get(Product, sale.product_id)
+        result.append({"id": sale.id, "product": product.name if product else "کالای حذف‌شده",
+            "quantity": sale.quantity, **profit_summary(sale.quantity, sale.sale_price, sale.historical_cost,
+                sale.replacement_cost, sale.discount), "created_at": sale.created_at})
+    return money_response(result)
+
+
+@app.get("/api/sales/summary", response_class=DecimalJSONResponse)
+def sales_summary(user: CurrentUser, db: Database):
+    sales = db.scalars(select(Sale).where(Sale.tenant_id == user.tenant_id)).all()
+    summaries = [profit_summary(s.quantity, s.sale_price, s.historical_cost, s.replacement_cost, s.discount) for s in sales]
+    replacement = [s["replacement_profit"] for s in summaries if s["replacement_profit"] is not None]
+    return money_response({"sale_count": len(sales),
+        "net_revenue": money(sum((s["net_revenue"] for s in summaries), Decimal("0"))),
+        "historical_profit": money(sum((s["historical_profit"] for s in summaries), Decimal("0"))),
+        "replacement_profit": money(sum(replacement, Decimal("0"))) if replacement else None,
+        "replacement_priced_sales": len(replacement)})
+
+
+@app.get("/api/analytics/sales-daily", response_class=DecimalJSONResponse)
+def daily_sales(user: CurrentUser, db: Database, limit: int = 31):
+    sales = db.scalars(select(Sale).where(Sale.tenant_id == user.tenant_id).order_by(Sale.created_at.desc()).limit(min(max(limit, 1) * 100, 5000))).all()
+    by_day: dict[str, Decimal] = {}
+    for sale in sales:
+        day = sale.created_at.date().isoformat()
+        by_day[day] = by_day.get(day, Decimal("0")) + profit_summary(
+            sale.quantity, sale.sale_price, sale.historical_cost, sale.replacement_cost, sale.discount)["net_revenue"]
+    return money_response([{"date": day, "net_revenue": money(total)} for day, total in sorted(by_day.items())][-min(max(limit, 1), 366):])
+
+
+@app.get("/api/inventory/movements", response_class=DecimalJSONResponse)
+def list_movements(user: CurrentUser, db: Database, limit: int = 100):
+    rows = db.scalars(select(InventoryMovement).where(InventoryMovement.tenant_id == user.tenant_id)
+        .order_by(InventoryMovement.created_at.desc()).limit(min(limit, 200))).all()
+    return money_response([{"id": row.id, "product_id": row.product_id, "kind": row.kind, "quantity": row.quantity,
+        "unit_cost": row.unit_cost, "reference": row.reference, "created_at": row.created_at} for row in rows])
+
+
+@app.get("/api/dashboard", response_class=DecimalJSONResponse)
+def dashboard(user: CurrentUser, db: Database):
+    products = db.scalars(select(Product).where(Product.tenant_id == user.tenant_id, Product.deleted_at.is_(None))).all()
+    sales = db.scalars(select(Sale).where(Sale.tenant_id == user.tenant_id)).all()
+    profits = [profit_summary(s.quantity, s.sale_price, s.historical_cost, s.replacement_cost, s.discount) for s in sales]
+    revenue = sum((p["net_revenue"] for p in profits), Decimal("0"))
+    historical_profit = sum((p["historical_profit"] for p in profits), Decimal("0"))
+    replacement_known = [p["replacement_profit"] for p in profits if p["replacement_profit"] is not None]
+    return money_response({"sales_total": money(revenue), "historical_profit": money(historical_profit),
+        "replacement_profit": money(sum(replacement_known, Decimal("0"))) if replacement_known else None,
+        "replacement_priced_sales": len(replacement_known),
+        "inventory_value": money(sum((p.quantity * p.cost for p in products), Decimal("0"))),
+        "low_stock_count": sum(1 for p in products if p.quantity <= p.min_quantity),
+        "critical_products": [{"id": p.id, "name": p.name, "quantity": p.quantity, "sale_price": p.sale_price,
+            "replacement_cost": p.replacement_cost} for p in products if p.replacement_cost is not None and p.sale_price < p.replacement_cost],
+        "product_count": len(products), "sale_count": len(sales)})
+
+
+@app.post("/api/pricing/check", response_class=DecimalJSONResponse)
+def pricing_check(data: PriceCheckInput, user: CurrentUser):
+    try:
+        suggested = target_price(data.replacement_cost if data.replacement_cost is not None else data.cost,
+                                data.target_margin_percent)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    summary = profit_summary(Decimal("1"), data.sale_price, data.cost, data.replacement_cost)
+    if data.replacement_cost is None:
+        status, reason = "insufficient_data", "هزینه جایگزینی ثبت نشده؛ ریسک جایگزینی قابل محاسبه نیست."
+    elif summary["replacement_profit"] < 0:
+        status, reason = "critical", "قیمت فروش از هزینه جایگزینی کمتر است."
+    elif data.sale_price < suggested:
+        status, reason = "warning", "قیمت فروش از قیمت لازم برای حاشیه سود هدف کمتر است."
+    else:
+        status, reason = "safe", "قیمت فروش حاشیه سود هدف را پوشش می‌دهد."
+    return money_response({**summary, "target_price": suggested, "status": status, "reason": reason})
+
+
+@app.post("/api/scenarios", response_class=DecimalJSONResponse)
+def scenario(data: PriceCheckInput, user: CurrentUser, purchase_increase_percent: Decimal = Decimal("0"),
+             sale_change_percent: Decimal = Decimal("0")):
+    base_cost = data.replacement_cost if data.replacement_cost is not None else data.cost
+    base = profit_summary(Decimal("1"), data.sale_price, data.cost, base_cost)
+    changed_cost = money(base_cost * (Decimal("1") + purchase_increase_percent / 100))
+    changed_sale = money(data.sale_price * (Decimal("1") + sale_change_percent / 100))
+    after = profit_summary(Decimal("1"), changed_sale, data.cost, changed_cost)
+    return money_response({"before_profit": base["replacement_profit"], "after_profit": after["replacement_profit"],
+        "change": money(after["replacement_profit"] - base["replacement_profit"]),
+        "assumptions": {"purchase_increase_percent": purchase_increase_percent,
+            "sale_change_percent": sale_change_percent, "units": 1, "basis": "هزینه جایگزینی"}})
+
+
+@app.get("/api/contacts/{kind}")
+def list_contacts(kind: str, user: CurrentUser, db: Database):
+    if kind not in ("customer", "supplier"):
+        raise HTTPException(404, "نوع مخاطب نامعتبر است")
+    contacts = db.scalars(select(Contact).where(Contact.tenant_id == user.tenant_id, Contact.kind == kind).order_by(Contact.name)).all()
+    return [{"id": c.id, "name": c.name, "phone": c.phone, "notes": c.notes} for c in contacts]
+
+
+@app.post("/api/contacts/{kind}", status_code=201)
+def create_contact(kind: str, data: ContactInput, user: CurrentUser, db: Database):
+    if kind not in ("customer", "supplier"):
+        raise HTTPException(404, "نوع مخاطب نامعتبر است")
+    contact = Contact(tenant_id=user.tenant_id, kind=kind, **data.model_dump())
+    db.add(contact)
+    db.commit()
+    db.refresh(contact)
+    return {"id": contact.id, "name": contact.name, "phone": contact.phone, "notes": contact.notes}
+
+
+@app.get("/api/assistant/status")
+def assistant_status(user: CurrentUser):
+    configured = bool(os.getenv("OPENAI_API_KEY"))
+    return {"provider": "openai" if configured else "disabled", "configured": configured, "available": False,
+        "message": "اتصال واقعی و ابزارهای امن پاسخ‌گویی AI هنوز در این نسخه پیاده‌سازی نشده‌اند."}
