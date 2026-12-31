@@ -14,7 +14,6 @@ import {
   BriefcaseBusiness,
   Check,
   ChevronDown,
-  Clock3,
   FileSpreadsheet,
   Gauge,
   LayoutDashboard,
@@ -35,14 +34,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import {
-  Area,
-  AreaChart,
-  CartesianGrid,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-} from "recharts";
+import { SalesTrend } from './SalesTrend';
 import {
   CriticalProduct,
   ApiError,
@@ -317,14 +309,6 @@ function App() {
     queryFn: () => request<SalesSummary>("/api/sales/summary"),
     enabled: !!token,
   });
-  const dailySales = useQuery({
-    queryKey: ["sales-daily"],
-    queryFn: () =>
-      request<{ date: string; net_revenue: string }[]>(
-        "/api/analytics/sales-daily",
-      ),
-    enabled: !!token,
-  });
   const movements = useQuery({
     queryKey: ["movements"],
     queryFn: () => request<InventoryMovement[]>("/api/inventory/movements"),
@@ -575,8 +559,7 @@ function App() {
             <DashboardPage
               data={dashboard.data}
               products={products.data ?? []}
-              dailySales={dailySales.data ?? []}
-              loading={dashboard.isLoading || dailySales.isLoading}
+              loading={dashboard.isLoading}
               onPage={setPage}
               onCreateSale={() => setModal("sale")}
             />
@@ -719,14 +702,12 @@ function pageDescription(page: Page) {
 function DashboardPage({
   data,
   products,
-  dailySales,
   loading,
   onPage,
   onCreateSale,
 }: {
   data?: Dashboard;
   products: Product[];
-  dailySales: { date: string; net_revenue: string }[];
   loading: boolean;
   onPage: (p: Page) => void;
   onCreateSale: () => void;
@@ -768,17 +749,6 @@ function DashboardPage({
       note: "موجودی × بهای میانگین",
     },
   ];
-  const calendar = new Intl.DateTimeFormat("fa-IR-u-ca-persian", {
-    day: "numeric",
-    month: "short",
-  });
-  const chartData = dailySales.map((row) => ({
-    day: calendar.format(new Date(`${row.date}T12:00:00`)),
-    sales: Number(row.net_revenue),
-  }));
-  const dateRange = dailySales.length
-    ? `${calendar.format(new Date(`${dailySales[0].date}T12:00:00`))} تا ${calendar.format(new Date(`${dailySales.at(-1)?.date}T12:00:00`))}`
-    : "با ثبت فروش نمایش داده می‌شود";
   return (
     <>
       <section className="metric-grid">
@@ -810,96 +780,7 @@ function DashboardPage({
         })}
       </section>
       <section className="dashboard-grid">
-        <article className="panel chart-panel">
-          <div className="panel-heading">
-            <div>
-              <span className="section-kicker">نبض فروش</span>
-              <h2>روند فروش ثبت‌شده</h2>
-              <p>جمع درآمد خالص فاکتورهای هر روز</p>
-            </div>
-            <span className="select-button">
-              {numberFa(chartData.length)} روز ثبت‌شده
-            </span>
-          </div>
-          <div className="chart-key">
-            <span />
-            <b>فروش (تومان)</b>
-            <small>صرفاً بر اساس فاکتورهای واقعی ثبت‌شده</small>
-          </div>
-          {chartData.length ? (
-            <div className="chart-area">
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart
-                  data={chartData}
-                  margin={{ top: 12, right: 4, left: 4, bottom: 0 }}
-                >
-                  <defs>
-                    <linearGradient id="salesFill" x1="0" y1="0" x2="0" y2="1">
-                      <stop
-                        offset="0%"
-                        stopColor="#1b9d90"
-                        stopOpacity={0.18}
-                      />
-                      <stop offset="95%" stopColor="#1b9d90" stopOpacity={0} />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid
-                    vertical={false}
-                    stroke="var(--line)"
-                    strokeDasharray="3 5"
-                  />
-                  <XAxis
-                    dataKey="day"
-                    axisLine={false}
-                    tickLine={false}
-                    tick={{ fill: "var(--muted)", fontSize: 10 }}
-                    dy={10}
-                  />
-                  <Tooltip
-                    contentStyle={{
-                      background: "var(--panel)",
-                      border: "1px solid var(--line)",
-                      borderRadius: 12,
-                      fontFamily: "Vazirmatn",
-                    }}
-                    formatter={(v: number) => [toman(v), "فروش"]}
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="sales"
-                    stroke="#168b82"
-                    strokeWidth={2.5}
-                    fill="url(#salesFill)"
-                    activeDot={{
-                      r: 5,
-                      fill: "#fff",
-                      stroke: "#168b82",
-                      strokeWidth: 2,
-                    }}
-                  />
-                </AreaChart>
-              </ResponsiveContainer>
-            </div>
-          ) : (
-            <div className="chart-empty">
-              <BarChart3 size={24} />
-              <b>
-                {loading
-                  ? "در حال بارگذاری فروش…"
-                  : "هنوز فاکتور فروشی ثبت نشده"}
-              </b>
-              <span>
-                پس از ثبت معامله، روند روزانهٔ واقعی اینجا نمایش داده می‌شود.
-              </span>
-            </div>
-          )}
-          <div className="chart-foot">
-            <span>
-              <Clock3 size={13} /> بازهٔ ثبت: {dateRange}
-            </span>
-            <span>ارقام این نمودار ساختگی نیستند.</span>
-          </div>
-        </article>
+        <SalesTrend />
         <article className="panel risk-panel">
           <div className="panel-heading">
             <div>
